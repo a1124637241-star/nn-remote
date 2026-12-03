@@ -33,18 +33,51 @@ def safe_resolve(path_str: Optional[str]) -> Path:
     raise PermissionError(f"Access outside allowed roots: {path_str}")
 
 
+def _shortcut_label(root: Path, resolved: Path) -> str:
+    try:
+        if resolved == UPLOAD_DIR.resolve():
+            return "nn快传目录"
+    except OSError:
+        pass
+    known = {
+        _HOME / "Desktop": "桌面",
+        _HOME / "Downloads": "下载",
+        _HOME / "Documents": "文档",
+    }
+    for path_key, label in known.items():
+        try:
+            if resolved == path_key.resolve():
+                return label
+        except OSError:
+            continue
+    return root.name or str(resolved)
+
+
+def _build_shortcuts() -> list[dict]:
+    shortcuts: list[dict] = []
+    seen: set[Path] = set()
+    for root in ALLOWED_ROOTS:
+        try:
+            resolved = root.resolve()
+            if resolved in seen or not resolved.exists() or not resolved.is_dir():
+                continue
+            safe_resolve(str(resolved))
+            seen.add(resolved)
+            shortcuts.append({
+                "name": _shortcut_label(root, resolved),
+                "path": str(resolved),
+                "is_dir": True,
+            })
+        except (OSError, PermissionError):
+            continue
+    return shortcuts
+
+
 def list_directory(path_str: Optional[str] = None) -> dict:
     if not path_str:
         return {
             "path": "",
-            "shortcuts": [
-                {"name": "nn快传目录", "path": str(UPLOAD_DIR), "is_dir": True},
-                {"name": "桌面", "path": r"E:\桌面", "is_dir": True},
-                {"name": "下载", "path": os.path.expanduser(r"~\Downloads"), "is_dir": True},
-                {"name": "C盘", "path": "C:\\", "is_dir": True},
-                {"name": "D盘", "path": "D:\\", "is_dir": True},
-                {"name": "E盘", "path": "E:\\", "is_dir": True},
-            ],
+            "shortcuts": _build_shortcuts(),
             "entries": list_directory(str(UPLOAD_DIR))["entries"],
         }
 

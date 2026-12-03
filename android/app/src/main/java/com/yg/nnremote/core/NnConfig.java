@@ -20,6 +20,10 @@ public class NnConfig {
     public String relayUrl = "";
     /** P2P 打洞用的 STUN 主机（空则用中继主机；都空则不打洞） */
     public String stunHost = "";
+    /** P2P 打洞用的 STUN 端口（默认 3478） */
+    public int stunPort = 3478;
+    /** 电脑端 Host Agent HTTP 端口（默认 48080） */
+    public int hostPort = 48080;
     public String easytierNode = "";
     public String easytierUdpNode = "";
     public String easytierVirtualHost = "";
@@ -71,6 +75,8 @@ public class NnConfig {
         cfg.hostName = sp.getString("host_name", "");
         cfg.relayUrl = sp.getString("relay_url", "");
         cfg.stunHost = sp.getString("stun_host", "");
+        cfg.stunPort = sanitizePort(sp.getInt("stun_port", 3478), 3478);
+        cfg.hostPort = sanitizePort(sp.getInt("host_port", 48080), 48080);
         cfg.easytierNode = sp.getString("et_node", "");
         cfg.easytierUdpNode = sp.getString("et_udp_node", "");
         cfg.easytierVirtualHost = sp.getString("et_virtual_host", "");
@@ -80,7 +86,7 @@ public class NnConfig {
         for (String ip : lans.split(",")) {
             if (!ip.trim().isEmpty()) cfg.lanCandidates.add(ip.trim());
         }
-        UdpP2PClient.setStunHost(cfg.effectiveStunHost());
+        UdpP2PClient.setStunServer(cfg.effectiveStunHost(), cfg.effectiveStunPort());
         cfg.customHostIp = sp.getString("custom_host_ip", "");
         cfg.preferredEngine = sp.getString("preferred_engine", "auto");
         cfg.defaultControlMode = sp.getString("default_mode", "pointer_mode");
@@ -173,6 +179,8 @@ public class NnConfig {
                 .putString("host_name", nz(hostName))
                 .putString("relay_url", nz(relayUrl))
                 .putString("stun_host", nz(stunHost))
+                .putInt("stun_port", effectiveStunPort())
+                .putInt("host_port", effectiveHostPort())
                 .putString("et_node", nz(easytierNode))
                 .putString("et_udp_node", nz(easytierUdpNode))
                 .putString("et_virtual_host", nz(easytierVirtualHost))
@@ -180,10 +188,22 @@ public class NnConfig {
                 .putString("et_net_secret", nz(easytierNetSecret))
                 .putString("lan_candidates", String.join(",", lanCandidates))
                 .apply();
-        UdpP2PClient.setStunHost(effectiveStunHost());
+        UdpP2PClient.setStunServer(effectiveStunHost(), effectiveStunPort());
     }
 
     private static String nz(String s) { return s == null ? "" : s.trim(); }
+
+    private static int sanitizePort(int port, int fallback) {
+        return (port > 0 && port <= 65535) ? port : fallback;
+    }
+
+    public int effectiveHostPort() {
+        return sanitizePort(hostPort, 48080);
+    }
+
+    public int effectiveStunPort() {
+        return sanitizePort(stunPort, 3478);
+    }
 
     public boolean hasEasyTier() {
         return easytierNode != null && !easytierNode.isEmpty()
@@ -215,8 +235,38 @@ public class NnConfig {
             JSONObject o = new JSONObject(new String(raw, StandardCharsets.UTF_8));
             agentToken = o.getString("token");
             hostName = o.optString("name", "");
+            hostPort = sanitizePort(o.optInt("port", 48080), 48080);
             relayUrl = o.optString("relay", "");
-            stunHost = o.optString("stun", "");
+            Object stunObj = o.opt("stun");
+            if (stunObj instanceof JSONObject) {
+                JSONObject so = (JSONObject) stunObj;
+                stunHost = so.optString("host", "").trim();
+                stunPort = sanitizePort(so.optInt("port", 3478), 3478);
+            } else if (stunObj instanceof String) {
+                String s = ((String) stunObj).trim();
+                int colon = s.lastIndexOf(':');
+                if (colon > 0 && s.indexOf(':') == colon) {
+                    stunHost = s.substring(0, colon).trim();
+                    try {
+                        stunPort = sanitizePort(Integer.parseInt(s.substring(colon + 1).trim()), 3478);
+                    } catch (NumberFormatException ignored) {
+                        stunPort = 3478;
+                    }
+                } else {
+                    stunHost = s;
+                    stunPort = 3478;
+                }
+            } else if (stunObj instanceof Number) {
+                stunHost = "";
+                stunPort = sanitizePort(((Number) stunObj).intValue(), 3478);
+            } else {
+                stunHost = "";
+                stunPort = 3478;
+            }
+            int explicitStunPort = o.optInt("stun_port", 0);
+            if (explicitStunPort > 0 && explicitStunPort <= 65535) {
+                stunPort = explicitStunPort;
+            }
             lanCandidates.clear();
             JSONArray lan = o.optJSONArray("lan");
             if (lan != null) for (int i = 0; i < lan.length(); i++) lanCandidates.add(lan.getString(i));

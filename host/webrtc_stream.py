@@ -24,6 +24,7 @@ from aiortc import (
 )
 from aiortc.rtcrtpsender import RTCRtpSender
 
+import control_router
 import win_display
 import win_input
 try:
@@ -1070,6 +1071,13 @@ class LiveFrameHub:
                 "bitrate_kbps": self._active_bitrate_kbps,
             }
 
+    def _compute_active_tracks(self, now_mono: Optional[float] = None) -> tuple[bool, bool]:
+        """Return (need_h264, need_nnf2); both tracks may be active concurrently."""
+        now = time.monotonic() if now_mono is None else float(now_mono)
+        need_h264 = (now - self._last_h264_access) < 4.5
+        need_nnf2 = (now - self._last_nnf2_access) < 4.5
+        return need_h264, need_nnf2
+
     def _capture_loop(self):
         # 守护外壳：单帧异常（分辨率/缩放切换时的尺寸不一致等）不能让采集线程永久死掉，
         # 否则客户端会一直"待机 0 帧"黑屏
@@ -1162,9 +1170,7 @@ class LiveFrameHub:
                             else:
                                 self._half_since = 0.0
                         half_mode = self._half_mode
-                        need_h264 = (now_mono - self._last_h264_access) < 4.5
-                        # Strictly disable redundant CPU NNF2/JPEG encoding whenever H.264 P2P stream is active!
-                        need_nnf2 = (not need_h264) and ((now_mono - self._last_nnf2_access) < 4.5)
+                        need_h264, need_nnf2 = self._compute_active_tracks(now_mono)
 
                     if now_mono - self._last_keepawake >= 15.0:
                         self._last_keepawake = now_mono
@@ -1238,6 +1244,8 @@ class LiveFrameHub:
                         fb = _make_placeholder_image(min(1280, max_w), max(360, int(round(min(1280, max_w) * 9 / 16))))
                         cur_rgb = np.asarray(fb, dtype=np.uint8)
                         fh, fw = cur_rgb.shape[:2]
+                        nnf2_w, nnf2_h = fw, fh
+                        src_w, src_h = fw, fh
                         ow, oh = fw, fh
                         raw_sig = None
                         bgra_for_h264 = np.empty((fh, fw, 4), dtype=np.uint8)
@@ -1247,6 +1255,7 @@ class LiveFrameHub:
                         bgra_for_h264[:, :, 3] = 255
                     else:
                         buf_h, buf_w = arr_bgra.shape[:2]
+                        src_w, src_h = buf_w, buf_h
                         if buf_w < ow and need_h264:
                             # Already GPU-downsampled to exact half-res BGRA -> feed straight into NVENC bgr0!
                             fw = max(2, buf_w & ~1)
@@ -1262,6 +1271,13 @@ class LiveFrameHub:
                             else:
                                 fw = max(2, ow & ~1)
                                 fh = max(2, oh & ~1)
+                        nnf2_cap_w = min(max_w, buf_w) if buf_w < ow else max_w
+                        if ow > nnf2_cap_w:
+                            nnf2_w = max(2, int(nnf2_cap_w) & ~1)
+                            nnf2_h = max(2, int(round(oh * (nnf2_w / float(ow)))) & ~1)
+                        else:
+                            nnf2_w = max(2, ow & ~1)
+                            nnf2_h = max(2, oh & ~1)
                         if need_h264 and not bwe_is_lan:
                             fps_cap = min(fps_cap, 60)
                         raw_sig = None if (not need_nnf2 or (dxgi_unchanged and not force_kf and self._prev_raw_sig is not None)) else np.ascontiguousarray(arr_bgra[::16, ::16, :3])
@@ -1325,7 +1341,7 @@ class LiveFrameHub:
                                 h264_skip = False
                                 emitted_real_frame = True
 
-                    # ===== Track B: NNF2 MJPEG/Delta (only when HTTP/Web/fallback consumer is active) =====
+                    # ===== Track B: NNF2 MJPEG/Delta (runs whenever HTTP/Web/Relay subscriber is active) =====
                     pkt_flags = FLAG_UNCHANGED
                     pkt_bytes = b""
                     full_jpg_bytes = None
@@ -1338,8 +1354,8 @@ class LiveFrameHub:
                             or arr_bgra is None
                             or self._prev_raw_sig is None
                             or (raw_sig is not None and raw_sig.shape != self._prev_raw_sig.shape)
-                            or self._prev_raw_wh != (ow, oh)
-                            or self._prev_out_wh != (fw, fh)
+                            or self._prev_raw_wh != (src_w, src_h)
+                            or self._prev_out_wh != (nnf2_w, nnf2_h)
                             or self._frames_since_kf >= 240
                         )
 
@@ -1349,7 +1365,7 @@ class LiveFrameHub:
                             else:
                                 pkt_flags = FLAG_UNCHANGED
                                 next_seq = self._seq + 1
-                                pkt_bytes = _pack_nnf2(next_seq, ow, oh, fw, fh, 0, 0, cursor_id, FLAG_UNCHANGED, b"")
+                                pkt_bytes = _pack_nnf2(next_seq, ow, oh, nnf2_w, nnf2_h, 0, 0, cursor_id, FLAG_UNCHANGED, b"")
                                 self._last_unchanged_emit = now_mono
                                 self._last_cursor_id = cursor_id
                         elif not need_full_kf and raw_sig is not None:
@@ -1366,34 +1382,34 @@ class LiveFrameHub:
                                 else:
                                     pkt_flags = FLAG_UNCHANGED
                                     next_seq = self._seq + 1
-                                    pkt_bytes = _pack_nnf2(next_seq, ow, oh, fw, fh, 0, 0, cursor_id, FLAG_UNCHANGED, b"")
+                                    pkt_bytes = _pack_nnf2(next_seq, ow, oh, nnf2_w, nnf2_h, 0, 0, cursor_id, FLAG_UNCHANGED, b"")
                                     self._last_unchanged_emit = now_mono
                                     self._last_cursor_id = cursor_id
                             else:
                                 ys, xs = np.where(diff)
                                 rx0 = max(0, int(xs.min()) * 16 - 32)
                                 ry0 = max(0, int(ys.min()) * 16 - 32)
-                                rx1 = min(ow, int(xs.max()) * 16 + 48)
-                                ry1 = min(oh, int(ys.max()) * 16 + 48)
-                                sx = fw / float(ow)
-                                sy = fh / float(oh)
+                                rx1 = min(src_w, int(xs.max()) * 16 + 48)
+                                ry1 = min(src_h, int(ys.max()) * 16 + 48)
+                                sx = nnf2_w / float(max(1, src_w))
+                                sy = nnf2_h / float(max(1, src_h))
                                 x0 = max(0, int(rx0 * sx) & ~1)
                                 y0 = max(0, int(ry0 * sy) & ~1)
-                                x1 = min(fw, (int(rx1 * sx) + 2) & ~1)
-                                y1 = min(fh, (int(ry1 * sy) + 2) & ~1)
+                                x1 = min(nnf2_w, (int(rx1 * sx) + 2) & ~1)
+                                y1 = min(nnf2_h, (int(ry1 * sy) + 2) & ~1)
                                 if x1 - x0 < 32:
-                                    x0 = max(0, min(fw - 32, x0) & ~1)
-                                    x1 = min(fw, x0 + 32)
+                                    x0 = max(0, min(nnf2_w - 32, x0) & ~1)
+                                    x1 = min(nnf2_w, x0 + 32)
                                 if y1 - y0 < 32:
-                                    y0 = max(0, min(fh - 32, y0) & ~1)
-                                    y1 = min(fh, y0 + 32)
-                                if (x1 - x0) * (y1 - y0) > (fw * fh * 0.55):
+                                    y0 = max(0, min(nnf2_h - 32, y0) & ~1)
+                                    y1 = min(nnf2_h, y0 + 32)
+                                if (x1 - x0) * (y1 - y0) > (nnf2_w * nnf2_h * 0.55):
                                     need_full_kf = True
                                 else:
-                                    ox0 = max(0, min(ow - 2, int(round(x0 / sx))))
-                                    oy0 = max(0, min(oh - 2, int(round(y0 / sy))))
-                                    ox1 = max(ox0 + 2, min(ow, int(round(x1 / sx))))
-                                    oy1 = max(oy0 + 2, min(oh, int(round(y1 / sy))))
+                                    ox0 = max(0, min(src_w - 2, int(round(x0 / sx))))
+                                    oy0 = max(0, min(src_h - 2, int(round(y0 / sy))))
+                                    ox1 = max(ox0 + 2, min(src_w, int(round(x1 / sx))))
+                                    oy1 = max(oy0 + 2, min(src_h, int(round(y1 / sy))))
                                     sw, sh = ox1 - ox0, oy1 - oy0
                                     sub_bgra = np.ascontiguousarray(arr_bgra[oy0:oy1, ox0:ox1])
                                     patch_im = Image.frombuffer("RGB", (sw, sh), sub_bgra, "raw", "BGRX", 0, 1)
@@ -1406,7 +1422,7 @@ class LiveFrameHub:
                                     pkt_flags = FLAG_DELTA
                                     next_seq = self._seq + 1
                                     pkt_bytes = _pack_nnf2(
-                                        next_seq, ow, oh, fw, fh, x0, y0, cursor_id, FLAG_DELTA, patch_jpg
+                                        next_seq, ow, oh, nnf2_w, nnf2_h, x0, y0, cursor_id, FLAG_DELTA, patch_jpg
                                     )
                                     self._prev_raw_sig = raw_sig
                                     self._frames_since_kf += 1
@@ -1418,17 +1434,17 @@ class LiveFrameHub:
                             if arr_bgra is not None:
                                 if raw_sig is None:
                                     raw_sig = np.ascontiguousarray(arr_bgra[::16, ::16, :3])
-                                full_jpg_bytes = mjpeg_enc.encode_bgra(arr_bgra, fw, fh, qual)
+                                full_jpg_bytes = mjpeg_enc.encode_bgra(arr_bgra, nnf2_w, nnf2_h, qual)
                             else:
-                                full_jpg_bytes = _encode_keyframe_jpeg(cur_rgb, qual, fw)
+                                full_jpg_bytes = _encode_keyframe_jpeg(cur_rgb, qual, nnf2_w)
                             pkt_flags = FLAG_KEYFRAME
                             next_seq = self._seq + 1
                             pkt_bytes = _pack_nnf2(
-                                next_seq, ow, oh, fw, fh, 0, 0, cursor_id, FLAG_KEYFRAME, full_jpg_bytes
+                                next_seq, ow, oh, nnf2_w, nnf2_h, 0, 0, cursor_id, FLAG_KEYFRAME, full_jpg_bytes
                             )
                             self._prev_raw_sig = raw_sig
-                            self._prev_raw_wh = (ow, oh)
-                            self._prev_out_wh = (fw, fh)
+                            self._prev_raw_wh = (src_w, src_h)
+                            self._prev_out_wh = (nnf2_w, nnf2_h)
                             self._frames_since_kf = 0
                             self._last_cursor_id = cursor_id
                             self._last_unchanged_emit = now_mono
@@ -1733,111 +1749,7 @@ class WebRTCSessionManager:
         }
 
     def dispatch_control(self, msg: dict, state: Optional[DesktopCaptureState] = None) -> Optional[dict]:
-        t = msg.get("t")
-        if t in ("mouse_rel", "mouse_abs", "mouse_btn", "wheel", "key", "text", "shortcut"):
-            live_frame_hub.notify_user_input()
-        if state is not None:
-            rect = state.current_rect
-        else:
-            rect = self._get_display_rect(msg.get("display_index"))
-
-        if t == "mouse_rel":
-            win_input.send_mouse("move_rel", dx=float(msg.get("dx", 0)), dy=float(msg.get("dy", 0)))
-        elif t == "mouse_abs":
-            ev_name = str(msg.get("ev", "move_abs"))
-            win_input.send_mouse(
-                ev_name,
-                nx=msg.get("nx"),
-                ny=msg.get("ny"),
-                button=msg.get("btn", "left"),
-                display_rect=rect,
-            )
-            if ev_name in ("click_abs", "dblclick_abs", "up_abs") and str(msg.get("btn", "left")).lower() == "left":
-                try:
-                    import win_ime_watch
-                    win_ime_watch.ime_watcher.notify_click(msg.get("nx"), msg.get("ny"), get_cursor_shape())
-                except Exception:
-                    pass
-        elif t == "mouse_btn":
-            ev_name = str(msg.get("ev", "click"))
-            win_input.send_mouse(ev_name, button=msg.get("btn", "left"))
-            if ev_name in ("click", "up", "mouse_up", "dblclick") and str(msg.get("btn", "left")).lower() == "left":
-                try:
-                    import win_ime_watch
-                    win_ime_watch.ime_watcher.notify_click(None, None, get_cursor_shape())
-                except Exception:
-                    pass
-        elif t == "wheel":
-            win_input.send_mouse("wheel", wheel=int(msg.get("dy", 0)), hwheel=int(msg.get("dx", 0)))
-        elif t == "key":
-            vk = win_input.resolve_vk(msg.get("k"))
-            if vk:
-                win_input.send_key_event(vk, action=msg.get("ev", "tap"), modifiers=msg.get("mods"))
-        elif t == "text":
-            win_input.send_unicode_text(str(msg.get("s", "")))
-        elif t == "shortcut":
-            win_input.run_system_action(str(msg.get("a", "")))
-        elif t == "clip_set":
-            win_input.set_clipboard_text(str(msg.get("s", "")))
-        elif t == "clip_get":
-            return {"t": "clip", "s": win_input.get_clipboard_text()}
-        elif t == "stream_cfg":
-            disp_i = int(msg["display_index"]) if "display_index" in msg else None
-            fps_v = int(msg["fps"]) if "fps" in msg else None
-            mw_v = int(msg["max_width"]) if "max_width" in msg else None
-            q_v = int(msg["quality"]) if "quality" in msg else None
-            br_v = int(msg["bitrate_kbps"]) if msg.get("bitrate_kbps") else None
-            live_frame_hub.set_stream_params(
-                display_index=disp_i,
-                max_width=mw_v,
-                quality=q_v,
-                fps=fps_v,
-                bitrate_kbps=br_v,
-            )
-            live_frame_hub.request_keyframe()
-            if state is not None:
-                if disp_i is not None:
-                    state.display_index = disp_i
-                if fps_v is not None:
-                    state.fps = fps_v
-                if mw_v is not None:
-                    state.max_width = mw_v
-                if "bitrate_bps" in msg:
-                    state.bitrate_bps = int(msg["bitrate_bps"])
-            return {
-                "t": "cfg_ack",
-                **live_frame_hub.get_stream_params(),
-                "bitrate_bps": state.bitrate_bps if state is not None else 0,
-            }
-        elif t == "p2p_offer":
-            import udp_p2p
-            return udp_p2p.p2p_server.handle_offer(msg)
-        elif t == "ping":
-            ime_st = None
-            try:
-                import win_ime_watch
-                ime_st = win_ime_watch.ime_watcher.get_state()
-            except Exception:
-                ime_st = None
-            if state is not None:
-                return {
-                    "t": "pong",
-                    "ts": msg.get("ts"),
-                    "fps": state.actual_fps,
-                    "fps_cap": live_frame_hub.get_stream_params()["fps"],
-                    "cap_ms": state.capture_ms,
-                    "cap_ok": state.capture_ok,
-                    "cursor": self._current_cursor_shape(),
-                    "ime": ime_st,
-                }
-            st = live_frame_hub.get_stats()
-            return {
-                "t": "pong",
-                "ts": msg.get("ts"),
-                "ime": ime_st,
-                **st,
-            }
-        return None
+        return control_router.control_router.dispatch_control(msg, state=state)
 
     async def close_session(self, session_id: str):
         item = self.sessions.pop(session_id, None)
@@ -1855,3 +1767,8 @@ class WebRTCSessionManager:
 
 
 rtc_manager = WebRTCSessionManager()
+control_router.control_router.configure(
+    frame_hub=live_frame_hub,
+    get_display_rect=rtc_manager._get_display_rect,
+    get_cursor_shape=get_cursor_shape,
+)

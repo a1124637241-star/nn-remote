@@ -2,10 +2,13 @@ import ctypes
 from ctypes import wintypes
 import json
 import os
+from pathlib import Path
 import subprocess
 import threading
 import time
 from typing import Optional
+
+import nn_config
 
 user32 = ctypes.WinDLL("user32", use_last_error=True)
 kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
@@ -30,8 +33,30 @@ DISPLAY_DEVICE_PRIMARY_DEVICE = 0x00000004
 WDA_NONE = 0x00000000
 WDA_EXCLUDEFROMCAPTURE = 0x00000011
 
-BACKUP_FILE = r"E:\远程\NN-Remote\host-agent\display_backup.json"
-SET_DPI_EXE = r"C:\Program Files\Sunshine\tools\SetDpi.exe"
+
+def _resolve_backup_file() -> str:
+    configured = nn_config.CONFIG.get("display_backup_file")
+    if configured:
+        return str(Path(configured))
+    cfg_path = getattr(nn_config, "CONFIG_PATH", None)
+    if cfg_path:
+        return str(Path(cfg_path).parent / "display_backup.json")
+    return str(Path(nn_config.DATA_DIR) / "display_backup.json")
+
+
+BACKUP_FILE = _resolve_backup_file()
+SET_DPI_EXE = str(nn_config.CONFIG.get("set_dpi_exe") or r"C:\Program Files\Sunshine\tools\SetDpi.exe")
+
+
+def _run_set_dpi(dpi_pct: int) -> bool:
+    exe = SET_DPI_EXE
+    if not exe or not os.path.isfile(exe):
+        return False
+    try:
+        subprocess.Popen([exe, str(int(dpi_pct))], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        return True
+    except Exception:
+        return False
 
 
 class POINTL(ctypes.Structure):
@@ -152,10 +177,12 @@ def list_displays() -> list[dict]:
 
 
 def _save_backup(displays: list[dict]):
-    if os.path.exists(BACKUP_FILE):
+    backup_path = Path(BACKUP_FILE)
+    if backup_path.exists():
         return
+    backup_path.parent.mkdir(parents=True, exist_ok=True)
     data = {d["device_name"]: {"width": d["width"], "height": d["height"], "fps": d["fps"]} for d in displays}
-    with open(BACKUP_FILE, "w", encoding="utf-8") as f:
+    with open(backup_path, "w", encoding="utf-8") as f:
         json.dump(data, f, indent=2)
 
 
@@ -228,12 +255,9 @@ def adapt_for_phone(phone_w: int, phone_h: int, fps: Optional[int] = None, devic
     out = apply_resolution(target["device_name"], best["width"], best["height"], fps or best["max_fps"], save_backup=False)
     out["adapted_from"] = f"{pw}x{ph}"
     out["matched_mode"] = best
-    if out.get("ok") and os.path.exists(SET_DPI_EXE):
-        try:
-            dpi_pct = 125 if best["height"] <= 1080 else 150
-            subprocess.Popen([SET_DPI_EXE, str(dpi_pct)], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-        except Exception:
-            pass
+    if out.get("ok"):
+        dpi_pct = 125 if best["height"] <= 1080 else 150
+        _run_set_dpi(dpi_pct)
     return out
 
 
@@ -249,11 +273,7 @@ def restore_resolution() -> dict:
         os.remove(BACKUP_FILE)
     except OSError:
         pass
-    if os.path.exists(SET_DPI_EXE):
-        try:
-            subprocess.Popen([SET_DPI_EXE, "150"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-        except Exception:
-            pass
+    _run_set_dpi(150)
     return {"ok": all(r.get("ok") for r in results), "restored": results}
 
 

@@ -84,6 +84,7 @@ def load() -> dict:
     return cfg
 
 
+CONFIG_PATH = Path(os.environ.get("NN_CONFIG", HOST_DIR / "config.json"))
 CONFIG = load()
 DATA_DIR = Path(CONFIG["data_dir"])
 CERTS_DIR = DATA_DIR / "certs"
@@ -183,13 +184,22 @@ def relay_base_url() -> str:
 def pair_code(token: str) -> str:
     """生成给手机端粘贴的配对码：nn1: + base64url(JSON)。包含令牌，等同密码，勿外传。"""
     et = CONFIG["easytier"]
+    stun_cfg = CONFIG.get("stun") or {}
+    if isinstance(stun_cfg, dict):
+        stun_host = str(stun_cfg.get("host") or "").strip()
+        stun_port = int(stun_cfg.get("port") or CONFIG.get("stun_port", 3478))
+    else:
+        stun_host = str(stun_cfg).strip()
+        stun_port = int(CONFIG.get("stun_port", 3478))
     payload = {
         "v": 1,
         "name": socket.gethostname(),
         "token": token,
         "lan": local_ipv4s(),
-        "port": CONFIG["http_port"],
+        "port": int(CONFIG.get("http_port", 48080)),
         "relay": relay_base_url(),
+        "stun": stun_host,
+        "stun_port": stun_port,
         "easytier": et if et.get("node") else None,
     }
     raw = json.dumps(payload, ensure_ascii=False, separators=(",", ":")).encode("utf-8")

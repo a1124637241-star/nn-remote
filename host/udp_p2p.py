@@ -13,6 +13,7 @@ import time
 from typing import Optional
 
 import numpy as np
+import control_router
 import webrtc_stream
 
 MAGIC = b"NNP2"
@@ -927,7 +928,7 @@ class UdpP2PServer:
         import json
         try:
             msg = json.loads(raw_json.decode("utf-8"))
-            resp = webrtc_stream.rtc_manager.dispatch_control(msg)
+            resp = control_router.dispatch_control(msg)
             if resp is None:
                 return b'{"ok":true}'
             return json.dumps(resp, ensure_ascii=False).encode("utf-8")
@@ -1109,3 +1110,4 @@ class UdpP2PServer:
 
 
 p2p_server = UdpP2PServer()
+control_router.control_router.configure(p2p_offer_handler=p2p_server.handle_offer)

@@ -226,6 +226,18 @@ async def handle_ws_host(reader: asyncio.StreamReader, writer: asyncio.StreamWri
                             await ws_send_frame(c_writer, 0x1, json.dumps(inner).encode("utf-8"))
                         except Exception:
                             pass
+                elif mtype == "server_event":
+                    inner = msg.get("msg")
+                    if inner is not None:
+                        raw_ev = json.dumps(inner, ensure_ascii=False).encode("utf-8")
+                        dead_cids = []
+                        for cid, c_writer in list(control_clients.items()):
+                            try:
+                                await ws_send_frame(c_writer, 0x1, raw_ev)
+                            except Exception:
+                                dead_cids.append(cid)
+                        for cid in dead_cids:
+                            control_clients.pop(cid, None)
     except Exception:
         pass
     finally:

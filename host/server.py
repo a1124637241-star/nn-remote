@@ -33,6 +33,7 @@ import uvicorn
 import websockets
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+import control_router
 import file_manager
 import udp_p2p
 import webrtc_stream
@@ -40,6 +41,14 @@ import win_display
 import win_ime_watch
 import win_input
 import nn_config
+
+control_router.control_router.configure(
+    frame_hub=webrtc_stream.live_frame_hub,
+    get_display_rect=webrtc_stream.rtc_manager._get_display_rect,
+    get_cursor_shape=webrtc_stream.get_cursor_shape,
+    ime_watcher=win_ime_watch.ime_watcher,
+    p2p_offer_handler=udp_p2p.p2p_server.handle_offer,
+)
 
 CFG = nn_config.CONFIG
 CERTS_DIR = nn_config.CERTS_DIR
@@ -103,6 +112,7 @@ def _broadcast_server_event(ev: dict) -> None:
     if loop is None or loop.is_closed():
         return
     txt = json.dumps(ev, ensure_ascii=False)
+    relay_txt = json.dumps({"type": "server_event", "msg": ev}, ensure_ascii=False)
 
     async def _push_all():
         dead = []
@@ -113,6 +123,18 @@ def _broadcast_server_event(ev: dict) -> None:
                 dead.append(ws)
         for ws in dead:
             _ACTIVE_CTRL_WS.discard(ws)
+
+        dead_relay = []
+        for rws in list(_ACTIVE_RELAY_WS):
+            try:
+                await rws.send(relay_txt)
+            except Exception:
+                dead_relay.append(rws)
+        for rws in dead_relay:
+            try:
+                _ACTIVE_RELAY_WS.remove(rws)
+            except ValueError:
+                pass
 
     try:
         loop.call_soon_threadsafe(lambda: asyncio.create_task(_push_all()))
@@ -951,6 +973,8 @@ async def relay_bridge_loop():
             "sunshine_port": 47984,
             "agent_http_port": HTTP_PORT,
         }))
+        if ws not in _ACTIVE_RELAY_WS:
+            _ACTIVE_RELAY_WS.append(ws)
 
         async def heartbeat():
             while True:
@@ -975,6 +999,10 @@ async def relay_bridge_loop():
                         await ws.send(json.dumps({"type": "ctrl_resp", "cid": cid, "msg": resp}))
         finally:
             hb_task.cancel()
+            try:
+                _ACTIVE_RELAY_WS.remove(ws)
+            except ValueError:
+                pass
 
     while True:
         try:
@@ -1030,10 +1058,6 @@ async def relay_stream_loop():
                     last_seq = 0
                     need_kf = True
                     webrtc_stream.live_frame_hub.request_keyframe()
-                    continue
-
-                if udp_p2p.p2p_server.has_active_h264_peer():
-                    await asyncio.sleep(0.25)
                     continue
 
                 tr = getattr(ws, "transport", None)

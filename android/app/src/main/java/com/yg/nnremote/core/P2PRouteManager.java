@@ -59,7 +59,7 @@ public class P2PRouteManager {
 
     private static volatile Process easytierProc;
     private static final StringBuilder easyTierLog = new StringBuilder();
-    private static final int[] FORWARD_TCP_PORTS = {47984, 47989, 48010, 48080};
+    private static final int[] BASE_FORWARD_TCP_PORTS = {47984, 47989, 48010};
     private static final int[] FORWARD_UDP_PORTS = {47998, 47999, 48000, 48010};
 
     public static synchronized void stopBuiltInEasyTier() {
@@ -154,12 +154,13 @@ public class P2PRouteManager {
         }
         if (cfg.hasEasyTier()) candidates.add(cfg.easytierVirtualHost);
 
+        final int hostPort = cfg.effectiveHostPort();
         // Concurrent HTTP health probe across physical LAN & direct candidates
         ExecutorService pool = Executors.newFixedThreadPool(Math.max(2, candidates.size()));
         List<Callable<RouteResult>> tasks = new ArrayList<>();
         for (String ip : candidates) {
             tasks.add(() -> {
-                String candidateUrl = "http://" + ip + ":48080";
+                String candidateUrl = "http://" + ip + ":" + hostPort;
                 int rttAgent = httpHealthPing(candidateUrl, 800);
                 int rttSun = tcpPing(ip, 47989, 700);
                 if (rttAgent >= 0) {
@@ -219,12 +220,13 @@ public class P2PRouteManager {
                         appendLog("[P2P] exited early, using physical relay channel");
                         break;
                     }
-                    int rttAgent = httpHealthPing("http://127.0.0.1:48080", 650);
+                    String localEasyTierUrl = "http://127.0.0.1:" + hostPort;
+                    int rttAgent = httpHealthPing(localEasyTierUrl, 650);
                     if (rttAgent >= 0) {
                         if (!relayHostOnline || relayRtt < 0 || rttAgent < relayRtt - 15) {
                             diag.append("高速直连隧道: 端到端校验通过 (").append(rttAgent).append(" ms)");
                             return new RouteResult(true, false, true, true,
-                                    "", "http://127.0.0.1:48080",
+                                    "", localEasyTierUrl,
                                     "P2P直连", rttAgent, diag.toString(), finalCachedInfo);
                         } else {
                             diag.append("物理云端通道更快 (").append(relayRtt).append(" ms < ").append(rttAgent).append(" ms)");
@@ -291,13 +293,16 @@ public class P2PRouteManager {
         String stun = cfg.effectiveStunHost();
         if (!stun.isEmpty()) {
             cmd.add("--stun-servers");
-            cmd.add(stun + ":3478");
+            cmd.add(stun + ":" + cfg.effectiveStunPort());
         }
         cmd.add("--hostname");
         cmd.add("android-" + Build.MODEL.replaceAll("\\s+", "_"));
 
         String target = cfg.easytierVirtualHost;
-        for (int p : FORWARD_TCP_PORTS) {
+        Set<Integer> tcpPorts = new LinkedHashSet<>();
+        for (int p : BASE_FORWARD_TCP_PORTS) tcpPorts.add(p);
+        tcpPorts.add(cfg.effectiveHostPort());
+        for (int p : tcpPorts) {
             cmd.add("--port-forward");
             cmd.add("tcp://127.0.0.1:" + p + "/" + target + ":" + p);
         }

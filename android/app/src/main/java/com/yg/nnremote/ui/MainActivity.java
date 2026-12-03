@@ -393,9 +393,10 @@ public class MainActivity extends AppCompatActivity {
                 body.put("name", android.os.Build.MODEL);
                 body.put("uniqueid", cfg.uniqueId);
                 body.put("cert", com.yg.nnremote.core.PrePairedCryptoProvider.clientCertPem(this));
+                int hostPort = cfg.effectiveHostPort();
                 for (String h : hosts) {
                     try {
-                        agent.postJsonRawUrl("http://" + h + ":48080/api/sunshine/client-cert", token, body, 2500);
+                        agent.postJsonRawUrl("http://" + h + ":" + hostPort + "/api/sunshine/client-cert", token, body, 2500);
                         return;
                     } catch (Exception ignored) {}
                 }

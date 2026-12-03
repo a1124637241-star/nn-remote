@@ -89,10 +89,16 @@ public class UdpP2PClient {
     private static final long PLI_MIN_INTERVAL_MS = 200L;
 
     private static volatile String STUN_HOST = "";
+    private static volatile int STUN_PORT = 3478;
 
     /** 由 NnConfig 设置（配对码里的 stun / 中继主机）；为空时不做 STUN 探测，只走局域网。 */
     public static void setStunHost(String host) { STUN_HOST = host == null ? "" : host.trim(); }
-    private static final int STUN_PORT = 3478;
+
+    /** 由 NnConfig 设置 STUN 主机与端口。 */
+    public static void setStunServer(String host, int port) {
+        STUN_HOST = host == null ? "" : host.trim();
+        STUN_PORT = (port > 0 && port <= 65535) ? port : 3478;
+    }
     private static final int STUN_MAGIC_COOKIE = 0x2112A442;
 
     private static final class PeerCandidate {
